@@ -1,35 +1,47 @@
 """sigma(X): sum of all positive divisors of X, for up to 128 X < 2^62.
 
-Trial division by primes below 1000, deterministic Miller-Rabin with the
-seven bases that decide every n < 2^64, Pollard rho with Brent's cycle
-search (gcd batched every 128 steps), retrying with a new constant when a
-cycle closes without a factor. Exact integer arithmetic throughout, so
-sums past 2^64 stay exact. Deterministic: no randomness anywhere.
+Factoring pipeline: trial division by primes below 1000, deterministic
+Miller-Rabin with the seven bases that decide every n < 2^64, and
+Pollard rho with Brent's cycle search (gcd batched every 128 steps),
+retrying with a new constant when a cycle closes without a factor.
+Exact integer arithmetic throughout, so sums past 2^64 stay exact.
+Deterministic: no randomness anywhere.
 """
 import os
 import sys
 from math import gcd, isqrt
 
 
-def _small_primes():
-    sieve = bytearray(b"\x01") * 1000
+def _primes_below(limit):
+    sieve = bytearray(b"\x01") * limit
     sieve[0:2] = b"\x00\x00"
-    for i in range(2, 32):
+    for i in range(2, isqrt(limit) + 1):
         if sieve[i]:
-            for j in range(i * i, 1000, i):
-                sieve[j] = 0
-    return [i for i in range(1000) if sieve[i]]
+            sieve[i * i : limit : i] = b"\x00" * ((limit - 1 - i * i) // i + 1)
+    return [i for i in range(limit) if sieve[i]]
 
 
-SMALL = _small_primes()
+SMALL_PRIMES = _primes_below(1000)
 # Deterministic Miller-Rabin bases for n < 2^64 (Jim Sinclair's set).
-BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+MR_BASES = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
+
+
+def _is_witness(a, d, s, n):
+    """True if base a proves n composite (n - 1 = d * 2**s, d odd)."""
+    x = pow(a, d, n)
+    if x == 1 or x == n - 1:
+        return False
+    for _ in range(s - 1):
+        x = x * x % n
+        if x == n - 1:
+            return False
+    return True
 
 
 def is_prime(n):
     if n < 2:
         return False
-    for p in SMALL:
+    for p in SMALL_PRIMES:
         if n % p == 0:
             return n == p
     d = n - 1
@@ -37,24 +49,15 @@ def is_prime(n):
     while d % 2 == 0:
         d //= 2
         s += 1
-    for a in BASES:
+    for a in MR_BASES:
         a %= n
-        if a == 0:
-            continue
-        x = pow(a, d, n)
-        if x == 1 or x == n - 1:
-            continue
-        for _ in range(s - 1):
-            x = x * x % n
-            if x == n - 1:
-                break
-        else:
+        if a and _is_witness(a, d, s, n):
             return False
     return True
 
 
-def _rho(n):
-    """A non-trivial factor of odd composite n (all small factors removed)."""
+def _pollard_rho(n):
+    """A non-trivial factor of odd composite n (small factors removed)."""
     if n % 2 == 0:
         return 2
     if n % 3 == 0:
@@ -95,10 +98,9 @@ def _rho(n):
         return g
 
 
-def _factor(n, out):
-    if n == 1:
-        return
-    for p in SMALL:
+def _strip_small(n, fac):
+    """Divide out primes below 1000; return the unfactored remainder."""
+    for p in SMALL_PRIMES:
         if p * p > n:
             break
         if n % p == 0:
@@ -106,47 +108,61 @@ def _factor(n, out):
             while n % p == 0:
                 n //= p
                 e += 1
-            out[p] = out.get(p, 0) + e
+            fac[p] = fac.get(p, 0) + e
             if n == 1:
-                return
+                break
+    return n
+
+
+def _factor(n, fac):
+    if n == 1:
+        return
+    n = _strip_small(n, fac)
     if n == 1:
         return
     if is_prime(n):
-        out[n] = out.get(n, 0) + 1
+        fac[n] = fac.get(n, 0) + 1
         return
     r = isqrt(n)
     if r * r == n:  # square of a prime (or of a composite): halve the work
         sub = {}
         _factor(r, sub)
         for p, e in sub.items():
-            out[p] = out.get(p, 0) + 2 * e
+            fac[p] = fac.get(p, 0) + 2 * e
         return
-    d = _rho(n)
-    _factor(d, out)
-    _factor(n // d, out)
+    d = _pollard_rho(n)
+    _factor(d, fac)
+    _factor(n // d, fac)
 
 
-def sigma(n):
-    fac = {}
-    _factor(n, fac)
+def _sigma_from_factors(fac):
     s = 1
     for p, e in fac.items():
         s *= (pow(p, e + 1) - 1) // (p - 1)
     return s
 
 
-def main():
-    inp = None
-    outp = None
+def sigma(n):
+    fac = {}
+    _factor(n, fac)
+    return _sigma_from_factors(fac)
+
+
+def _read_input():
+    """Return (input bytes, output path or None) for this run."""
     if os.path.isdir("/input"):
         names = sorted(os.listdir("/input"))
         if names:
-            inp = os.path.join("/input", names[0])
             os.makedirs("/output", exist_ok=True)
+            path = os.path.join("/input", names[0])
             outp = os.path.join(
                 "/output", os.path.splitext(names[0])[0] + ".out"
             )
-    data = open(inp, "rb").read() if inp else sys.stdin.buffer.read()
+            return open(path, "rb").read(), outp
+    return sys.stdin.buffer.read(), None
+
+
+def _solve(data):
     nums = list(map(int, data.split()))
     xs = nums[1 : 1 + nums[0]] if nums else []
     cache = {}
@@ -155,7 +171,12 @@ def main():
         if x not in cache:
             cache[x] = sigma(x)
         res.append(str(cache[x]))
-    text = "\n".join(res) + "\n"
+    return "\n".join(res) + "\n"
+
+
+def main():
+    data, outp = _read_input()
+    text = _solve(data)
     if outp:
         with open(outp, "w") as f:
             f.write(text)
